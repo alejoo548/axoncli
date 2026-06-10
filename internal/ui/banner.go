@@ -6,7 +6,6 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Axolotl colors matching the mascot
 var (
 	axolotlPink   = lipgloss.Color("#FF9EB5")
 	axolotlCoral  = lipgloss.Color("#FF8BA7")
@@ -17,7 +16,6 @@ var (
 	axolotlText   = lipgloss.Color("#4A4A4A")
 )
 
-// PrintBanner prints a clean startup banner — colored text only, no background fill.
 func PrintBanner(version string) {
 	pink := lipgloss.NewStyle().Bold(true).Foreground(axolotlPink)
 	cyan := lipgloss.NewStyle().Bold(true).Foreground(axolotlCyan)
@@ -39,7 +37,6 @@ func PrintBanner(version string) {
 	fmt.Println()
 }
 
-// PrintBannerCompact is a smaller version if needed (for very small terminals)
 func PrintBannerCompact() {
 	cyan := lipgloss.NewStyle().Foreground(axolotlCyan).Bold(true)
 	pink := lipgloss.NewStyle().Foreground(axolotlPink).Bold(true)

@@ -5,24 +5,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
 
-// Client is a lightweight Docker/Podman client that talks directly to the
-// Engine API over a Unix socket or TCP. It avoids the heavy github.com/docker/docker
-// SDK to keep the tool small and avoid dependency hell.
 type Client struct {
-	httpClient *http.Client
-	baseURL    string // e.g. http://localhost or unix socket is handled via Transport
-	socketPath string
+	httpClient      *http.Client
+	streamingClient *http.Client
+	baseURL         string
+	socketPath      string
 }
 
-// ContainerInfo is the UI-friendly container representation used across the app.
 type ContainerInfo struct {
 	ID      string
 	ShortID string
@@ -32,10 +27,9 @@ type ContainerInfo struct {
 	State   string
 	Status  string
 	Created time.Time
-	Ports   string // Pre-formatted port string, e.g. "8080->80, 443->443"
+	Ports   string
 }
 
-// port represents a port mapping from the Docker API.
 type port struct {
 	IP          string `json:"IP"`
 	PrivatePort int    `json:"PrivatePort"`
@@ -43,7 +37,6 @@ type port struct {
 	Type        string `json:"Type"`
 }
 
-// dockerContainer is the shape returned by GET /containers/json.
 type dockerContainer struct {
 	ID      string   `json:"Id"`
 	Names   []string `json:"Names"`
@@ -54,48 +47,30 @@ type dockerContainer struct {
 	Ports   []port   `json:"Ports"`
 }
 
-// NewClient creates a Docker/Podman client.
-// It follows the same rules as the official docker CLI:
-//
-//   - Honors DOCKER_HOST (unix://..., tcp://..., etc.)
-//   - Falls back to the default Docker socket
-//   - Tries common rootless Podman socket locations as a last resort
-//
-// The client performs a quick ping on creation to verify connectivity.
 func NewClient() (*Client, error) {
 	socketPath, baseURL, err := resolveSocket()
 	if err != nil {
 		return nil, err
 	}
 
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dialer := &net.Dialer{
-				Timeout:   5 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}
-			return dialer.DialContext(ctx, "unix", socketPath)
-		},
-		// Reasonable defaults for a local daemon
-		ForceAttemptHTTP2:     false,
-		MaxIdleConns:          10,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   5 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
+	transport := buildTransport(socketPath)
 
 	httpClient := &http.Client{
 		Transport: transport,
 		Timeout:   15 * time.Second,
 	}
 
-	c := &Client{
-		httpClient: httpClient,
-		baseURL:    baseURL,
-		socketPath: socketPath,
+	streamingClient := &http.Client{
+		Transport: transport,
 	}
 
-	// Verify we can actually talk to the daemon
+	c := &Client{
+		httpClient:      httpClient,
+		streamingClient: streamingClient,
+		baseURL:         baseURL,
+		socketPath:      socketPath,
+	}
+
 	if err := c.ping(context.Background()); err != nil {
 		return nil, fmt.Errorf("cannot connect to Docker/Podman daemon at %s: %w", socketPath, err)
 	}
@@ -103,12 +78,10 @@ func NewClient() (*Client, error) {
 	return c, nil
 }
 
-// Close is a no-op for the socket-based client (kept for API compatibility).
 func (c *Client) Close() error {
 	return nil
 }
 
-// ListContainers returns all containers (running + stopped).
 func (c *Client) ListContainers(ctx context.Context) ([]ContainerInfo, error) {
 	reqURL := c.baseURL + "/containers/json?all=true"
 
@@ -152,7 +125,6 @@ func (c *Client) ListContainers(ctx context.Context) ([]ContainerInfo, error) {
 	return result, nil
 }
 
-// ping performs a lightweight version check against the daemon.
 func (c *Client) ping(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/version", nil)
 	if err != nil {
@@ -171,63 +143,6 @@ func (c *Client) ping(ctx context.Context) error {
 	return nil
 }
 
-// resolveSocket figures out which Unix socket to use.
-// Priority:
-//  1. DOCKER_HOST env var (if set and is a unix socket)
-//  2. Default Docker socket: /var/run/docker.sock
-//  3. Rootless Docker: $XDG_RUNTIME_DIR/docker.sock
-//  4. Rootless Podman: $XDG_RUNTIME_DIR/podman/podman.sock or /run/user/$UID/podman/podman.sock
-func resolveSocket() (socketPath, baseURL string, err error) {
-	// 1. Explicit DOCKER_HOST
-	if host := os.Getenv("DOCKER_HOST"); host != "" {
-		if strings.HasPrefix(host, "unix://") {
-			path := strings.TrimPrefix(host, "unix://")
-			return path, "http://localhost", nil
-		}
-		// For tcp:// we would need a different transport.
-		// For MVP we focus on local Unix sockets (most common on Linux).
-		if strings.HasPrefix(host, "tcp://") {
-			return "", "", fmt.Errorf("tcp:// DOCKER_HOST is not supported in this MVP (use unix:// socket instead)")
-		}
-	}
-
-	// 2. Default system Docker socket
-	defaultDocker := "/var/run/docker.sock"
-	if fileExists(defaultDocker) {
-		return defaultDocker, "http://localhost", nil
-	}
-
-	// 3. Rootless Docker socket
-	if xdg := os.Getenv("XDG_RUNTIME_DIR"); xdg != "" {
-		rootlessDocker := filepath.Join(xdg, "docker.sock")
-		if fileExists(rootlessDocker) {
-			return rootlessDocker, "http://localhost", nil
-		}
-
-		// 4. Rootless Podman (very common on Fedora)
-		rootlessPodman := filepath.Join(xdg, "podman", "podman.sock")
-		if fileExists(rootlessPodman) {
-			return rootlessPodman, "http://localhost", nil
-		}
-	}
-
-	// 5. Fallback Podman system socket (rootful Podman or user service)
-	userID := os.Getenv("UID")
-	if userID == "" {
-		userID = fmt.Sprintf("%d", os.Getuid())
-	}
-	systemPodman := "/run/user/" + userID + "/podman/podman.sock"
-	if fileExists(systemPodman) {
-		return systemPodman, "http://localhost", nil
-	}
-
-	return "", "", fmt.Errorf("no Docker or Podman socket found. Tried:\n"+
-		"  - /var/run/docker.sock\n"+
-		"  - $XDG_RUNTIME_DIR/docker.sock\n"+
-		"  - $XDG_RUNTIME_DIR/podman/podman.sock\n"+
-		"  - /run/user/<uid>/podman/podman.sock\n\n"+
-		"Make sure Docker is running (sudo systemctl start docker) or Podman socket is enabled.")
-}
 
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
@@ -249,7 +164,6 @@ func primaryName(names []string) string {
 	return strings.TrimPrefix(name, "/")
 }
 
-// formatPorts turns Docker port mappings into a compact human string.
 func formatPorts(ports []port) string {
 	if len(ports) == 0 {
 		return ""
@@ -265,7 +179,6 @@ func formatPorts(ports []port) string {
 	return strings.Join(parts, ", ")
 }
 
-// StateColor returns a suggested color name for the container state (used by UI).
 func StateColor(state string) string {
 	switch strings.ToLower(state) {
 	case "running":
@@ -285,17 +198,14 @@ func StateColor(state string) string {
 	}
 }
 
-// IsRunning reports whether the container is currently running.
 func (c ContainerInfo) IsRunning() bool {
 	return strings.EqualFold(c.State, "running")
 }
 
-// IsExited reports whether the container has exited.
 func (c ContainerInfo) IsExited() bool {
 	return strings.EqualFold(c.State, "exited")
 }
 
-// DisplayStatus returns a pretty status string with a visual indicator.
 func (c ContainerInfo) DisplayStatus() string {
 	if c.IsRunning() {
 		return "● " + c.Status
@@ -306,11 +216,6 @@ func (c ContainerInfo) DisplayStatus() string {
 	return "◌ " + c.Status
 }
 
-// ============================================================================
-// Container control operations (for the TUI actions)
-// ============================================================================
-
-// StartContainer starts a stopped container.
 func (c *Client) StartContainer(ctx context.Context, id string) error {
 	reqURL := c.baseURL + "/containers/" + id + "/start"
 
@@ -324,7 +229,6 @@ func (c *Client) StartContainer(ctx context.Context, id string) error {
 	}
 	defer resp.Body.Close()
 
-	// Docker returns 204 on success, 304 if already running
 	if resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotModified {
 		body, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("failed to start container: %s", string(body))
@@ -332,7 +236,6 @@ func (c *Client) StartContainer(ctx context.Context, id string) error {
 	return nil
 }
 
-// StopContainer stops a running container.
 func (c *Client) StopContainer(ctx context.Context, id string) error {
 	reqURL := c.baseURL + "/containers/" + id + "/stop"
 
@@ -353,7 +256,6 @@ func (c *Client) StopContainer(ctx context.Context, id string) error {
 	return nil
 }
 
-// RestartContainer restarts a container.
 func (c *Client) RestartContainer(ctx context.Context, id string) error {
 	reqURL := c.baseURL + "/containers/" + id + "/restart"
 
@@ -374,7 +276,6 @@ func (c *Client) RestartContainer(ctx context.Context, id string) error {
 	return nil
 }
 
-// RemoveContainer removes a container (force remove).
 func (c *Client) RemoveContainer(ctx context.Context, id string) error {
 	reqURL := c.baseURL + "/containers/" + id + "?force=true"
 
@@ -395,8 +296,6 @@ func (c *Client) RemoveContainer(ctx context.Context, id string) error {
 	return nil
 }
 
-// GetLogs fetches the last N lines of logs for a container.
-// It returns stdout+stderr combined.
 func (c *Client) GetLogs(ctx context.Context, id string, tail int) (string, error) {
 	reqURL := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d", c.baseURL, id, tail)
 
@@ -405,8 +304,6 @@ func (c *Client) GetLogs(ctx context.Context, id string, tail int) (string, erro
 		return "", err
 	}
 
-	// Docker logs endpoint returns raw stream with headers, but for simplicity
-	// we ask for non-stream and read the body. For follow we would need hijack.
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", err
@@ -418,9 +315,6 @@ func (c *Client) GetLogs(ctx context.Context, id string, tail int) (string, erro
 		return "", fmt.Errorf("failed to get logs: %s", string(body))
 	}
 
-	// Docker log API prepends 8-byte headers per frame.
-	// For a simple "last N lines" we can strip them or just read.
-	// To keep it simple and reliable, we'll read and clean common prefixes.
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return "", err
@@ -430,7 +324,153 @@ func (c *Client) GetLogs(ctx context.Context, id string, tail int) (string, erro
 	return logs, nil
 }
 
-// cleanDockerLogs strips the 8-byte Docker log headers.
+type dockerLogStripper struct {
+	r         io.ReadCloser
+	remaining int
+}
+
+func (d *dockerLogStripper) Read(p []byte) (n int, err error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for d.remaining == 0 {
+		var hdr [8]byte
+		if _, err := io.ReadFull(d.r, hdr[:]); err != nil {
+			return 0, err
+		}
+		d.remaining = int(hdr[4])<<24 | int(hdr[5])<<16 | int(hdr[6])<<8 | int(hdr[7])
+	}
+	if len(p) > d.remaining {
+		p = p[:d.remaining]
+	}
+	n, err = d.r.Read(p)
+	d.remaining -= n
+	return
+}
+
+func (d *dockerLogStripper) Close() error { return d.r.Close() }
+
+func (c *Client) StreamLogs(ctx context.Context, id string, tail int) (io.ReadCloser, error) {
+	reqURL := fmt.Sprintf("%s/containers/%s/logs?stdout=1&stderr=1&tail=%d&follow=1", c.baseURL, id, tail)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.streamingClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("failed to stream logs: %s", string(body))
+	}
+
+	return &dockerLogStripper{r: resp.Body}, nil
+}
+
+
+
+type ContainerStats struct {
+	CPUPercent float64
+	MemUsed    uint64
+	MemLimit   uint64
+	NetRxBytes uint64 
+	NetTxBytes uint64 
+}
+
+type rawStats struct {
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+		OnlineCPUs     int    `json:"online_cpus"`
+	} `json:"cpu_stats"`
+	PreCPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+	} `json:"precpu_stats"`
+	MemoryStats struct {
+		Usage uint64 `json:"usage"`
+		Limit uint64 `json:"limit"`
+		Stats struct {
+			Cache        uint64 `json:"cache"`
+			InactiveFile uint64 `json:"inactive_file"`
+		} `json:"stats"`
+	} `json:"memory_stats"`
+	Networks map[string]struct {
+		RxBytes uint64 `json:"rx_bytes"`
+		TxBytes uint64 `json:"tx_bytes"`
+	} `json:"networks"`
+}
+
+func ParseStats(data []byte) (ContainerStats, error) {
+	var raw rawStats
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return ContainerStats{}, err
+	}
+
+	cpuDelta := float64(raw.CPUStats.CPUUsage.TotalUsage - raw.PreCPUStats.CPUUsage.TotalUsage)
+	sysDelta := float64(raw.CPUStats.SystemCPUUsage - raw.PreCPUStats.SystemCPUUsage)
+	cpus := raw.CPUStats.OnlineCPUs
+	if cpus == 0 {
+		cpus = 1
+	}
+	var cpuPct float64
+	if sysDelta > 0 && cpuDelta >= 0 {
+		cpuPct = (cpuDelta / sysDelta) * float64(cpus) * 100.0
+	}
+
+	memUsed := raw.MemoryStats.Usage
+	if cache := raw.MemoryStats.Stats.InactiveFile; cache > 0 && memUsed > cache {
+		memUsed -= cache
+	} else if cache := raw.MemoryStats.Stats.Cache; cache > 0 && memUsed > cache {
+		memUsed -= cache
+	}
+
+	var rxTotal, txTotal uint64
+	for _, iface := range raw.Networks {
+		rxTotal += iface.RxBytes
+		txTotal += iface.TxBytes
+	}
+
+	return ContainerStats{
+		CPUPercent: cpuPct,
+		MemUsed:    memUsed,
+		MemLimit:   raw.MemoryStats.Limit,
+		NetRxBytes: rxTotal,
+		NetTxBytes: txTotal,
+	}, nil
+}
+
+func (c *Client) StreamStats(ctx context.Context, id string) (io.ReadCloser, error) {
+	reqURL := fmt.Sprintf("%s/containers/%s/stats?stream=1", c.baseURL, id)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := c.streamingClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		return nil, fmt.Errorf("stats: %s", string(body))
+	}
+
+	return resp.Body, nil
+}
+
 func cleanDockerLogs(data []byte) string {
 	var out []byte
 	i := 0
@@ -439,7 +479,6 @@ func cleanDockerLogs(data []byte) string {
 			out = append(out, data[i:]...)
 			break
 		}
-		// header: [streamType, 0,0,0, size(4 bytes big endian)]
 		size := int(data[i+4])<<24 | int(data[i+5])<<16 | int(data[i+6])<<8 | int(data[i+7])
 		start := i + 8
 		end := start + size

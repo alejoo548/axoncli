@@ -2,37 +2,28 @@ package ui
 
 import "github.com/charmbracelet/lipgloss"
 
-// Theme defines all colors for a complete UI theme.
-// The entire interface (header, panels, list selection, action bar, logs,
-// status messages, borders, etc.) derives exclusively from these values.
-// This guarantees perfect adaptation when the user cycles themes.
 type Theme struct {
 	Name string
 
-	// Accents (mascot-inspired where possible)
-	Primary lipgloss.Color // main accent (used for keys, title, selection accent)
-	Accent  lipgloss.Color // secondary
+	Primary lipgloss.Color
+	Accent  lipgloss.Color
 	Pink    lipgloss.Color
 	Cyan    lipgloss.Color
 	Green   lipgloss.Color
 	Red     lipgloss.Color
 
-	// Backgrounds - these are the key for "more color" and adaptation
-	BgDark     lipgloss.Color // overall dark background
-	BgPanel    lipgloss.Color // panels, details, logs area
-	BgHeader   lipgloss.Color // top header bar
-	BgAction   lipgloss.Color // bottom action bar
+	BgDark     lipgloss.Color
+	BgPanel    lipgloss.Color
+	BgHeader   lipgloss.Color
+	BgAction   lipgloss.Color
 
-	// Selection
-	SelectedBg lipgloss.Color // background of the currently selected row
+	SelectedBg lipgloss.Color
 
-	// Borders & text
 	Border lipgloss.Color
-	Text   lipgloss.Color // primary text
-	Muted  lipgloss.Color // secondary / help text
+	Text   lipgloss.Color
+	Muted  lipgloss.Color
 }
 
-// Predefined themes. All adapt the whole interface (backgrounds, selection, text, accents).
 var (
 	ThemeAxon = Theme{
 		Name:       "Axon",
@@ -88,7 +79,6 @@ var (
 		Muted:      "#AAAAAA",
 	}
 
-	// New richer themes
 	ThemeDracula = Theme{
 		Name:       "Dracula",
 		Primary:    "#BD93F9",
@@ -305,7 +295,6 @@ var allThemes = []Theme{
 	ThemeMonokai,
 }
 
-// getThemeByName returns the theme or falls back to Axon.
 func getThemeByName(name string) Theme {
 	for _, t := range allThemes {
 		if t.Name == name {
@@ -315,7 +304,6 @@ func getThemeByName(name string) Theme {
 	return ThemeAxon
 }
 
-// nextTheme cycles to the next theme.
 func nextTheme(current Theme) Theme {
 	for i, t := range allThemes {
 		if t.Name == current.Name {

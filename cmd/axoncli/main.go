@@ -27,7 +27,6 @@ func main() {
 		os.Exit(0)
 	}
 
-	// Handle help before TUI (supports -h --help and after flag parse)
 	for _, arg := range os.Args[1:] {
 		if arg == "-h" || arg == "--help" {
 			fmt.Println("AxonCLI - A modern Docker & Podman TUI for developers")
@@ -57,19 +56,10 @@ func main() {
 		}
 	}
 
-	// ═══════════════════════════════════════════════════════════════
-	// Beautiful startup banner with the Axon axolotl mascot
-	// (recreated in colored characters / puntos, using the mascot's
-	// own pink + cyan + teal palette)
-	// ═══════════════════════════════════════════════════════════════
 	ui.PrintBanner(Version)
 
-	// Small delay so the colorful startup banner is visible when the program starts
-	// (before AltScreen takes over the terminal).
 	time.Sleep(650 * time.Millisecond)
 
-	// Initialize Docker client
-	// This respects DOCKER_HOST, DOCKER_CONTEXT, etc.
 	dockerClient, err := docker.NewClient()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error connecting to Docker daemon:\n  %v\n\n", err)
@@ -82,14 +72,12 @@ func main() {
 	}
 	defer dockerClient.Close()
 
-	// Create the Bubble Tea model (pass version for display)
 	model := ui.NewModel(dockerClient, Version)
 
-	// Create and run the program
 	p := tea.NewProgram(
 		model,
-		tea.WithAltScreen(),       // Use alternate screen buffer (clean exit)
-		tea.WithMouseCellMotion(), // Optional: enable mouse support for future
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
 	)
 
 	if _, err := p.Run(); err != nil {
